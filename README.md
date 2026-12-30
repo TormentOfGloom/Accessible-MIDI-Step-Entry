@@ -1,12 +1,16 @@
 # Accessible MIDI Step Entry
-A keyboard-first MIDI step recorder for REAPER's Virtual MIDI Keyboard. It provides spoken position feedback, note and chord audition, and keyboard control over note length, placement, and velocity.
 
-**Requirements:** 64-bit REAPER for Windows and OSARA. Tested with REAPER 6.83 and NVDA. The punctuation shortcuts use US Windows key positions.
+Accessible MIDI Step Entry is a keyboard-first MIDI step recorder for REAPER's Virtual MIDI Keyboard. It provides spoken position feedback, note and chord audition, and keyboard control over note length, placement, and velocity.
+
+**Requirements:** 64-bit REAPER for Windows and OSARA. The Alpha 1 baseline was tested with REAPER 6.83 and NVDA. The punctuation shortcuts use US Windows key positions.
+
+https://osara.reaperaccessibility.com/
 
 ## Install
 
 Extract the ZIP and keep its files together. In REAPER's **Main** Action List, choose **ReaScript → Load**, select **setup.lua**, and run **Install Accessible MIDI Step Entry**. Save your project and restart REAPER to load the native audio extension. Step Entry loads automatically on subsequent launches.
 
+Use a separate REAPER resource profile for side-by-side testing. To update an existing Step Entry installation in the same profile, run the new bundle's Setup. It stages the files and restores the previous build if the update fails. Save and fully reopen REAPER when Setup asks you to load an updated native audio extension.
 
 ## Use
 
@@ -22,21 +26,35 @@ Play and release VMK keys to enter notes. To enter a chord with one advance, hol
 | Semicolon or apostrophe | Previous or next subdivision or note duration |
 | Backspace | Switch between Subdivision and Note Duration modes |
 | Backslash | Switch between 8 and 16 subdivisions, or toggle auto-advance in Note Duration mode |
-| Backtick | Choose an advance mode or a note duration |
+| Backtick | Open the Subdivision Duration Menu or Note Duration Menu, depending on the current mode |
+| Ctrl+Backtick | Open the Osara Speech Feedback Menu. Also works while paused. |
 | Shift+Enter | Keep the edits, stop step recording, and return to the start of the MIDI item |
 | Page Up or Page Down | Raise or lower velocity by 10 at the cursor, within 1–127 |
-| Ctrl+Page Up | Enter an exact velocity at the cursor |
-| Shift+Page Up or Shift+Page Down | Audition and focus individual notes at the step |
-| Delete | Remove the current step's notes or the individually focused note |
+| Shift+Backtick | Enter an exact velocity |
+| Shift+V | Toggle fixed input velocity for the selected track |
+| Shift+A | Toggle whole-item editing scope for the item at the cursor |
+| Shift+Page Up or Shift+Page Down | Focus a note at the step, focus an item layer, or raise/lower fixed input velocity by 10 |
+| Shift+Left or Shift+Right | Transpose the current scope down or up one semitone |
+| Ctrl+Shift+Left or Ctrl+Shift+Right | Transpose the current scope down or up one octave |
+| Ctrl+Shift+V | Apply a velocity curve to the current item or focused layer |
+| Delete | Delete notes in the current scope, or delete the item in whole-item scope |
 | Escape | Cancel and revert this recording session |
 
-The menu checks the current setting. Subdivision mode offers Off, Bar, MIDI tick, 8, 8T, 16, 16T, 32 and 64 subdivisions per bar. The triplet grids use 12 and 24 steps per bar. Note Duration mode offers whole through thirty-second notes and their dotted counterparts. Semicolon and apostrophe move by the chosen duration in this mode. The note length also determines auto-advance when it is enabled. Existing item boundaries can shorten a note. Escape dismisses the menu.
+The menu checks the current setting. Subdivision mode offers Off, Bar, MIDI tick, 8, 8T, 16, 16T, 32, 32T, 64 and 64T subdivisions per bar. The triplet grids use 12, 24, 48 and 96 steps per bar, respectively. Note Duration mode offers whole through thirty-second notes and their dotted counterparts. Semicolon and apostrophe move by the chosen duration in this mode. The note length also determines auto-advance when it is enabled. Existing item boundaries can shorten a note. Escape dismisses the menu.
 
-Velocity changes apply to the current step's notes or the individually focused note. On a blank step, a velocity choice applies to the next note or chord recorded at that position. The **Step velocity…** button opens the exact-value dialog when there is room in the VMK's control row. The floating VMK also offers the dialog in its window menu. Ctrl+Page Up opens it at any window size during step recording.
+Velocity changes apply to the current step's notes or the individually focused note. On a blank step, a velocity choice applies to the next note or chord recorded at that position. The **Step velocity…** button opens the exact-value dialog when there is room in the VMK's control row. The floating VMK also offers the dialog in its window menu. Shift+Backtick opens it at any window size during step recording.
+
+Press **Shift+V**, then use **Shift+Backtick** or either Page Up or Page Down shortcut to choose a fixed velocity from 1 to 127. Live MIDI and newly step-recorded notes on the selected track use that value. The setting is remembered by track across REAPER restarts. Live velocity uses REAPER’s stock MIDI Velocity Control as an input effect while the mode is active on the selected track. Keep the track’s usual MIDI input, record-arm, and monitoring settings for VMK playback. When the effect is active, other live MIDI inputs routed to that track also use the fixed velocity. Toggle the mode off to remove the effect before saving a copy for use without Step Entry.
+
+Press **Shift+A** over an item to edit the whole item. Use **Shift+Page Up** or **Shift+Page Down** to cycle through layers by pitch and MIDI channel and back to all layers. For example, focus the snare layer to adjust all snare hits in the item. Whole-item scope remains active when the cursor moves on the same track. Press **Shift+A** again to return to step editing. Delete removes the item if all layers are in scope, or just the layer's notes if a layer is focused. Escape can restore an item deleted during the session.
+
+For a crescendo, press **Ctrl+Shift+V** and enter the starting and final velocities and choose a curve shape. Tab to the duration unit and use Up or Down to choose **Beats** or **Time**. Tab to the duration field and enter a relative duration. In Beats, `1.3.80` means one bar, three beats and 80 MIDI ticks. In Time, `00.500` means half a second. Leave the field blank to use the entire span from the first to last onset. With an explicit duration, the fade starts at the first onset in scope and stops at the end of the entered duration or the MIDI item, whichever comes first. Notes after the fade retain their velocity. Enter whole velocities from 1 to 127. An invalid value triggers the Windows default beep and returns focus to the field. Bézier uses neutral tension.
+
+**Ctrl+Backtick** opens the OSARA speech menu. Checked categories are spoken. Toggle a category to change it and reopen the menu to make another change. Settings are saved across REAPER restarts. Metronome and note audition audio are independent of these settings.
 
 The shortcuts apply while the Virtual MIDI Keyboard has focus. Enter, Shift+Enter and F1 work while paused. The stock VMK note keys play as usual.
 
-Each manual cursor move during recording triggers one click generated by REAPER's native click source. The preview uses the current pattern, speed, and time signature. It passes both beat faders, both click frequencies or sample paths, click length, and shape from **Metronome/pre-roll settings** into REAPER's click renderer. It reads a temporary copy of the live settings and deletes that copy after reading. Settings are refreshed when the dialog changes or the speed changes.
+When the project metronome is enabled, each manual cursor move during recording triggers one click generated by REAPER's native click source. The preview uses the current pattern, speed, and time signature. It passes both beat faders, both click frequencies or sample paths, click length, and shape from **Metronome/pre-roll settings** into REAPER's click renderer. It reads a temporary copy of the live settings and deletes that copy after reading. Settings are refreshed when the dialog changes or the speed changes.
 
 Keep custom metronome sample files with the project when moving it to another computer. If a path changes, relink that sample in REAPER's metronome settings.
 
@@ -48,5 +66,5 @@ Run **VMK step entry - uninstall.lua** from the **Main** Action List. You can al
 
 If Windows still has a native component open, the uninstaller detaches Step Entry and retires the locked file. REAPER removes it automatically on a later launch after the old instance releases it. One run of the uninstaller is enough.
 
-To remove an older installation that reports a locked DLL, load and run **uninstall.lua** from the Alpha 1 bundle.
+To remove an older installation that reports a locked DLL, load and run **uninstall.lua** from this bundle.
 
