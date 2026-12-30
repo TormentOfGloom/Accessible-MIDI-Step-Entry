@@ -11,7 +11,8 @@ namespace {
 enum Key {
   Toggle = 1, PreviousBar, NextBar, PreviousTick, NextTick,
   PreviousSubdivision, NextSubdivision, SwitchSubdivision, Menu, DeleteNotes, Cancel,
-  SwitchMode, Stop, VelocityUp, VelocityDown, SetVelocity, FocusUp, FocusDown, Help
+  SwitchMode, Stop, VelocityUp, VelocityDown, SetVelocity, FocusUp, FocusDown, Help,
+  FixedVelocity, SelectItem, TransposeDown, TransposeUp, Crescendo, OctaveDown, OctaveUp, SpeechMenu
 };
 
 constexpr std::array<unsigned, 11> keys{
@@ -70,8 +71,19 @@ bool down(int key) { return (GetKeyState(key) & 0x8000) != 0; }
 
 int stepCommand(unsigned key) {
   if (down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN)) return 0;
-  if (down(VK_CONTROL)) return !down(VK_SHIFT) && key == VK_PRIOR ? SetVelocity : 0;
+  if (down(VK_CONTROL)) {
+    if (!down(VK_SHIFT)) return key == VK_OEM_3 ? SpeechMenu : 0;
+    if (key == 'V') return Crescendo;
+    if (key == VK_LEFT) return OctaveDown;
+    if (key == VK_RIGHT) return OctaveUp;
+    return 0;
+  }
   if (down(VK_SHIFT)) {
+    if (key == VK_OEM_3) return SetVelocity;
+    if (key == 'V') return FixedVelocity;
+    if (key == 'A') return SelectItem;
+    if (key == VK_LEFT) return TransposeDown;
+    if (key == VK_RIGHT) return TransposeUp;
     if (key == VK_PRIOR) return FocusUp;
     if (key == VK_NEXT) return FocusDown;
     return key == VK_RETURN ? Stop : 0;
@@ -203,16 +215,23 @@ constexpr wchar_t helpText[] =
   L"Semicolon / Apostrophe    Previous / next subdivision or note duration\r\n"
   L"Backspace    Switch between Subdivision and Note Duration modes\r\n"
   L"Backtick    Choose auto-advance or the note duration for the current mode\r\n"
+  L"Ctrl+Backtick    Choose which events OSARA announces\r\n"
   L"Backslash    Switch 8 and 16 subdivisions, or toggle auto-advance in Note Duration mode\r\n"
-  L"Delete    Delete the step's notes, or just the focused note\r\n"
+  L"Delete    Delete the notes in scope, or delete the whole item when all layers are selected\r\n"
   L"Page Up / Down    Raise / lower velocity by 10, within 1 to 127\r\n"
-  L"Ctrl+Page Up    Set an exact velocity. The VMK Step velocity button also opens this dialog.\r\n"
-  L"Shift+Page Up / Down    Audition and focus one note at a time, then cycle back to All notes\r\n"
+  L"Shift+Backtick    Set an exact velocity. The VMK Step velocity button also opens this dialog.\r\n"
+  L"Shift+Page Up / Down    Audition and focus one note at a time, then cycle back to All notes. In item scope, cycle by pitch and channel.\r\n"
+  L"Shift+A    Toggle whole-item scope\r\n"
+  L"Shift+Left / Right    Transpose the current scope by one semitone\r\n"
+  L"Ctrl+Shift+Left / Right    Transpose the current scope by one octave\r\n"
+  L"Shift+V    Toggle fixed velocity for live and step input on this track\r\n"
+  L"Ctrl+Shift+V    Apply a velocity curve to the item or focused layer\r\n"
   L"\r\n"
   L"Examples\r\n"
   L"Turn auto-advance Off to stack notes at one position. Hold VMK keys together to enter a chord.\r\n"
   L"For a dotted quarter note, press Backspace, then Backtick and select Dotted quarter note.\r\n"
-  L"To change G to A in C-E-G, use Shift+Page Down until G is focused, then play A.\r\n";
+  L"To change G to A in C-E-G, focus G with Shift+Page Down, then press Shift+Right twice.\r\n"
+  L"To edit all snare hits, press Shift+A over the item, then focus the snare layer with Shift+Page Down.\r\n";
 
 INT_PTR CALLBACK helpDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
   if (message == WM_INITDIALOG) {
@@ -263,13 +282,15 @@ LRESULT CALLBACK intercept(int code, WPARAM removed, LPARAM data) {
         const bool repeat = (msg.lParam & (1L << 30)) != 0;
         if (!repeat) consumed[vk] = false;
         const int command = stepCommand(vk);
-        if (command && (editing || command == Toggle || command == Stop || command == Help)
+        if (command && (editing || command == Toggle || command == Stop || command == Help || command == FixedVelocity || command == SpeechMenu)
             && inKeyboard(msg.hwnd) && inKeyboard(GetFocus())) {
           const bool repeatable = (command >= PreviousBar && command <= NextSubdivision)
-            || command == VelocityUp || command == VelocityDown;
+            || command == VelocityUp || command == VelocityDown
+            || command == TransposeDown || command == TransposeUp || command == OctaveDown || command == OctaveUp;
           if (!repeat || (consumed[vk] && repeatable)) {
             enqueue(command);
-            if (command == Menu || command == SetVelocity || command == Help) keyboardFocus = GetFocus();
+            if (command == Menu || command == SetVelocity || command == Help || command == Crescendo || command == SpeechMenu)
+              keyboardFocus = GetFocus();
           }
           // Leave the repeat of a key that originally went to REAPER alone.
           if (!repeat || consumed[vk]) {

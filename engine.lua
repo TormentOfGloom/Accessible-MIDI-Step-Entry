@@ -14,10 +14,12 @@ local modes = {
   { label = "16T subdivisions per bar", movement = "subdivision", divisions = 24 },
   { label = "32 subdivisions per bar", movement = "subdivision", divisions = 32 },
   { label = "64 subdivisions per bar", movement = "subdivision", divisions = 64 },
+  { label = "32T subdivisions per bar", movement = "subdivision", divisions = 48 },
+  { label = "64T subdivisions per bar", movement = "subdivision", divisions = 96 },
 }
-local subdivisionOrder = {1, 2, 3, 4, 6, 5, 7, 8, 9}
+local subdivisionOrder = {1, 2, 3, 4, 6, 5, 7, 8, 10, 9, 11}
 local validDivisions = {
-  [8] = true, [12] = true, [16] = true, [24] = true, [32] = true, [64] = true,
+  [8] = true, [12] = true, [16] = true, [24] = true, [32] = true, [48] = true, [64] = true, [96] = true,
 }
 local shapes = {}
 for index, name in ipairs({"Whole", "Half", "Quarter", "Eighth", "Sixteenth", "Thirty-second"}) do
@@ -26,8 +28,26 @@ for index, name in ipairs({"Whole", "Half", "Quarter", "Eighth", "Sixteenth", "T
   shapes[#shapes + 1] = {label = "Dotted " .. name:lower() .. " note", quarters = quarters * 1.5}
 end
 
-local function speak(message)
-  r.osara_outputMessage(message)
+local speechCategories = {
+  {key = "position", label = "Cursor position and subdivision"},
+  {key = "track", label = "Track changes"},
+  {key = "session", label = "Step recording status"},
+  {key = "mode", label = "Movement and note duration modes"},
+  {key = "focus", label = "Note, layer and item focus"},
+  {key = "notes", label = "Note and item edits"},
+  {key = "velocity", label = "Velocity and crescendo"},
+  {key = "warning", label = "Warnings and errors"},
+}
+
+local function speechEnabled(category)
+  local muted = r.GetExtState(namespace, "muted speech")
+  return not ("|" .. muted .. "|"):find("|" .. category .. "|", 1, true)
+end
+
+local function speak(message, category)
+  if message and message ~= "" and speechEnabled(category or "warning") then
+    r.osara_outputMessage(message)
+  end
 end
 
 local function setting(key, default)
@@ -134,7 +154,12 @@ local function ticksPerQuarter()
   return r.SNM_GetIntConfigVar and math.max(1, r.SNM_GetIntConfigVar("miditicksperbeat", 960)) or 960
 end
 
-local function report(context, prefix)
+local function report(context, prefix, category)
+  if prefix and not speechEnabled(category or "warning") then prefix = nil end
+  if not speechEnabled("position") then
+    if prefix then r.osara_outputMessage(prefix) end
+    return
+  end
   local pos = position(context)
   local step = (pos.last - pos.first) / context.divisions
   local index = math.max(0, math.floor((pos.qn - pos.first + epsilon) / step))
@@ -148,12 +173,12 @@ local function report(context, prefix)
   local offset = math.max(0, math.floor(0.5 + ppq))
   local ruler = r.format_timestr_pos(pos.time, "", 2):gsub("%.", " dot ")
   if context.shapeMode then
-    speak(string.format("%s%s. %s.", prefix or "", ruler, shapes[context.shape].label))
+    speak(string.format("%s%s. %s.", prefix or "", ruler, shapes[context.shape].label), "position")
     return
   end
   local ticks = offset == 0 and "" or string.format(", plus %d MIDI ticks", offset)
   speak(string.format("%s%s. Subdivision %d of %d%s.", prefix or "", ruler,
-    index + 1, context.divisions, ticks))
+    index + 1, context.divisions, ticks), "position")
 end
 
 local function itemBounds(context)
@@ -386,6 +411,19 @@ local function notesAtCursor(context, track, time)
   return notes, take, item
 end
 
+local function itemNotes(take, layer)
+  local notes = {}
+  local _, count = r.MIDI_CountEvts(take)
+  for index = 0, count - 1 do
+    local ok, _, muted, onset, ending, channel, pitch, velocity = r.MIDI_GetNote(take, index)
+    if ok and (not layer or (layer.channel == channel and layer.pitch == pitch)) then
+      notes[#notes + 1] = {index = index, onset = onset, ending = ending,
+        channel = channel, pitch = pitch, velocity = velocity, muted = muted}
+    end
+  end
+  return notes
+end
+
 local function sameNote(a, b)
   return a.index == b.index and a.onset == b.onset and a.ending == b.ending
     and a.channel == b.channel and a.pitch == b.pitch
@@ -415,10 +453,54 @@ local function pitchName(pitch)
   return names[pitch % 12 + 1] .. " " .. tostring(math.floor(pitch / 12) - 1)
 end
 
+local function toggleItemScope(context, track, time)
+  if context.itemScope then
+    context.itemScope, context.noteFocus = nil, nil
+    speak("Step scope.", "focus")
+    return
+  end
+  local take = track and scanTrack(context, track, time).take
+  if not take then speak("No MIDI item here."); return end
+  context.noteFocus = nil
+  context.itemScope = {take = take, item = r.GetMediaItemTake_Item(take), track = track}
+  speak("Entire MIDI item selected.", "focus")
+end
+
+local function cycleItemLayer(context, direction)
+  local scope = context.itemScope
+  local layers, seen = {}, {}
+  for _, note in ipairs(itemNotes(scope.take)) do
+    local key = note.pitch * 16 + note.channel
+    if not seen[key] then
+      seen[key] = true
+      layers[#layers + 1] = note
+    end
+  end
+  if #layers == 0 then scope.layer = nil; speak("This item has no notes.", "focus"); return end
+  table.sort(layers, function(a, b)
+    return a.pitch * 16 + a.channel < b.pitch * 16 + b.channel
+  end)
+  local current = 0
+  for index, layer in ipairs(layers) do
+    if scope.layer and layer.pitch == scope.layer.pitch and layer.channel == scope.layer.channel then
+      current = index
+      break
+    end
+  end
+  local index = (current + direction) % (#layers + 1)
+  scope.layer = layers[index]
+  if not scope.layer then speak("All layers in the MIDI item.", "focus"); return end
+  local layer = scope.layer
+  local name = r.GetTrackMIDINoteNameEx(context.project, scope.track, layer.pitch, layer.channel)
+  speak(string.format("Item layer %d of %d, %s, MIDI %d, channel %d.", index, #layers,
+    name and name ~= "" and name or pitchName(layer.pitch), layer.pitch, layer.channel + 1), "focus")
+  previewGroup(context, scope.track, scope.item, {layer})
+end
+
 local function cycleNote(context, direction)
   local track, time = selectedTrack(context.project), r.GetCursorPositionEx(context.project)
   local notes, take, item = notesAtCursor(context, track, time)
-  if #notes == 0 then context.noteFocus = nil; speak("No notes at this step."); return end
+  if #notes == 0 then context.noteFocus = nil; speak("No notes at this step.", "focus"); return end
   table.sort(notes, function(a, b)
     if a.pitch ~= b.pitch then return a.pitch < b.pitch end
     return a.index < b.index
@@ -430,17 +512,17 @@ local function cycleNote(context, direction)
     local named = r.GetTrackMIDINoteNameEx(context.project, track, note.pitch, note.channel)
     local label = named and named ~= "" and named or pitchName(note.pitch)
     speak(string.format("Note %d of %d, %s, MIDI %d, velocity %d%s.", index, #notes, label,
-      note.pitch, note.velocity, note.muted and ", muted" or ""))
+      note.pitch, note.velocity, note.muted and ", muted" or ""), "focus")
     previewGroup(context, track, item, {note})
   else
     context.noteFocus = nil
-    speak("All notes at this step.")
+    speak("All notes at this step.", "focus")
     previewGroup(context, track, item, notes)
   end
 end
 
 local function audition(context, track, time)
-  if r.VMKStep_PlayProjectClick or r.VMKStep_PlayClick then
+  if r.GetToggleCommandStateEx(0, 40364) == 1 and (r.VMKStep_PlayProjectClick or r.VMKStep_PlayClick) then
     local settings = metronomeSettings(context)
     local voice = metronomeVoice(context, time, settings)
     if voice and voice ~= 0 then
@@ -471,14 +553,37 @@ local function clampVelocity(value)
   return math.max(1, math.min(127, value))
 end
 
-local function editNotes(context, track, time, notes, velocityChange)
+local function fixedVelocity(context, track)
+  if not track then return end
+  local value = context.fixedVelocities[r.GetTrackGUID(track)]
+  return value and value > 0 and value or nil
+end
+
+local function saveFixedVelocity(context, track, value)
+  context.fixedVelocities[r.GetTrackGUID(track)] = value
+  local entries = {}
+  for guid, saved in pairs(context.fixedVelocities) do
+    entries[#entries + 1] = guid .. "=" .. saved
+  end
+  r.SetExtState(namespace, "fixed velocities", table.concat(entries, ";"), true)
+end
+
+local function editNotes(context, track, time, notes, adjustment)
+  local scope = not notes and context.itemScope
+  local velocityChange = adjustment and not adjustment.transpose and adjustment
   local shapeEnd = notes and context.shapeMode
     and (r.TimeMap2_timeToQN(context.project, time) + shapes[context.shape].quarters) or nil
-  local take, message = resolveTake(context, track, time, notes ~= nil, shapeEnd)
+  local take, message
+  if scope then take = scope.take else
+    take, message = resolveTake(context, track, time, notes ~= nil, shapeEnd)
+  end
   if not take then return 0, message end
   local target = { project = context.project, take = take, item = r.GetMediaItemTake_Item(take) }
-  local start, limit = editRange(target, time)
-  if not start then return 0, limit end
+  local start, limit
+  if not scope then
+    start, limit = editRange(target, time)
+    if not start then return 0, limit end
+  end
   local snapshot = context.original[take]
   if not context.created[target.item] then
     local ok, bytes = r.MIDI_GetAllEvts(take, "")
@@ -490,8 +595,42 @@ local function editNotes(context, track, time, notes, velocityChange)
   end
   local existing, velocityPreview = {}, {}
   local affected, matched, lowest, highest = 0, 0, 127, 1
-  local group = notesAtCursor(context, track, time)
-  local focus = focusedIndex(context, group, take, time)
+  local group = scope and itemNotes(take, scope.layer) or notesAtCursor(context, track, time)
+  local focus = not scope and focusedIndex(context, group, take, time)
+  if adjustment and adjustment.transpose then
+    for _, note in ipairs(group) do
+      if (not focus or note == group[focus])
+          and (note.pitch + adjustment.transpose < 0 or note.pitch + adjustment.transpose > 127) then
+        return 0, "Transposition would move a note outside MIDI pitch 0 to 127. "
+      end
+    end
+  end
+  local first, last = math.huge, -math.huge
+  local durationProgress
+  if velocityChange and velocityChange.curve then
+    local itemStart, itemEnd = itemBounds(target)
+    local firstTick = r.MIDI_GetPPQPosFromProjTime(take, itemStart)
+    local endTick = r.MIDI_GetPPQPosFromProjTime(take, itemEnd)
+    local visible = {}
+    for _, note in ipairs(group) do
+      if note.onset >= firstTick - epsilon and note.onset < endTick - epsilon then
+        visible[#visible + 1] = note
+        first, last = math.min(first, note.onset), math.max(last, note.onset)
+      end
+    end
+    group = visible
+    if velocityChange.duration and first < math.huge then
+      durationProgress = velocityChange.duration(take, first, itemEnd)
+    end
+  end
+  if durationProgress then
+    local withinDuration = {}
+    for _, note in ipairs(group) do
+      if durationProgress(note.onset) <= 1 + epsilon then withinDuration[#withinDuration + 1] = note end
+    end
+    group = withinDuration
+  end
+  local transposedFocus
   local replacing = notes and context.noteFocus ~= nil
   if context.noteFocus and not focus then
     return 0, "The focused note changed. Select it again. "
@@ -515,9 +654,28 @@ local function editNotes(context, track, time, notes, velocityChange)
           affected = affected + 1
           context.noteFocus = nil
         end
+      elseif adjustment and adjustment.transpose then
+        local pitch = note.pitch + adjustment.transpose
+        if r.MIDI_SetNote(take, note.index, nil, nil, nil, nil, nil, pitch, nil, true) then
+          affected = affected + 1
+          note.pitch = pitch
+          if focus then transposedFocus = note end
+          if not note.muted and #velocityPreview < 32 then
+            velocityPreview[#velocityPreview + 1] = string.format("%02x%02x%02x", note.channel, pitch, note.velocity)
+          end
+        end
       elseif velocityChange then
         matched = matched + 1
-        local velocity = velocityChange.value or clampVelocity(note.velocity + velocityChange.delta)
+        local velocity
+        if velocityChange.curve then
+          local progress = durationProgress and durationProgress(note.onset)
+            or (last > first and (note.onset - first) / (last - first) or 0)
+          local fraction = velocityChange.curve(math.max(0, math.min(1, progress)))
+          velocity = math.floor(0.5 + velocityChange.start
+            + (velocityChange.final - velocityChange.start) * fraction)
+        else
+          velocity = velocityChange.value or clampVelocity(note.velocity + velocityChange.delta)
+        end
         if velocity ~= note.velocity then
           if r.MIDI_SetNote(take, note.index, nil, nil, nil, nil, nil, nil, velocity, true) then
             affected = affected + 1
@@ -526,7 +684,7 @@ local function editNotes(context, track, time, notes, velocityChange)
           end
         end
         lowest, highest = math.min(lowest, velocity), math.max(highest, velocity)
-        if not note.muted then
+        if not note.muted and #velocityPreview < 32 then
           velocityPreview[#velocityPreview + 1] = string.format("%02x%02x%02x", note.channel, note.pitch, velocity)
         end
       elseif r.MIDI_DeleteNote(take, note.index) then
@@ -547,7 +705,7 @@ local function editNotes(context, track, time, notes, velocityChange)
     for _, note in ipairs(notes) do
       if not existing[noteKey(note.channel, note.pitch)] and r.MIDI_InsertNote(
           take, false, false, start, math.max(start + 1, stop),
-          note.channel, note.pitch, override or note.velocity, true) then
+          note.channel, note.pitch, fixedVelocity(context, track) or override or note.velocity, true) then
         affected = affected + 1
       end
     end
@@ -560,7 +718,21 @@ local function editNotes(context, track, time, notes, velocityChange)
     context.lastItems[track] = target.item
     context.lastItem = target.item
     changed(target, replacing and "Replace step note pitch" or notes and "Step record MIDI notes"
-      or velocityChange and "Adjust step note velocity" or "Delete MIDI notes at step cursor")
+      or velocityChange and "Adjust MIDI note velocity"
+      or adjustment and adjustment.transpose and "Transpose MIDI notes" or "Delete MIDI notes")
+    if transposedFocus then
+      context.noteFocus = nil
+      for _, candidate in ipairs(notesAtCursor(context, track, time)) do
+        if candidate.onset == transposedFocus.onset and candidate.ending == transposedFocus.ending
+            and candidate.channel == transposedFocus.channel and candidate.pitch == transposedFocus.pitch then
+          context.noteFocus = {take = take, time = time, note = candidate}
+          break
+        end
+      end
+    end
+    if scope and scope.layer and adjustment and adjustment.transpose then
+      scope.layer.pitch = scope.layer.pitch + adjustment.transpose
+    end
     if snapshot then
       local _, after = r.MIDI_GetAllEvts(take, "")
       snapshot.after = after
@@ -574,9 +746,22 @@ local function adjustVelocity(context, command, bridge)
   local project = context.project
   local track, time = selectedTrack(project), r.GetCursorPositionEx(project)
   if not track then speak("Select one track first."); return end
-  local take, problem = resolveTake(context, track, time, false)
+  local scope = context.itemScope
+  local fixed = not scope and fixedVelocity(context, track)
+  local take, problem
+  if scope then
+    take = scope.take
+  elseif not fixed then
+    take, problem = resolveTake(context, track, time, false)
+  end
   local current
-  if take then
+  if fixed then
+    current = fixed
+  elseif scope then
+    local group = itemNotes(take, scope.layer)
+    if not group[1] then speak("No notes in the selected item scope."); return end
+    current = group[1].velocity
+  elseif take then
     local tick, errorMessage = editRange({project = project, item = r.GetMediaItemTake_Item(take),
       take = take}, time)
     if not tick then report(context, errorMessage); return end
@@ -595,7 +780,9 @@ local function adjustVelocity(context, command, bridge)
     and pending.value or context.lastVelocity or 96
   local change
   if command == "setVelocity" then
-    local ok, value = r.GetUserInputs(namespace, 1, "Velocity at cursor (1 to 127)", tostring(current or base))
+    local label = fixed and "Fixed track velocity (1 to 127)"
+      or scope and "Selected notes velocity (1 to 127)" or "Velocity at cursor (1 to 127)"
+    local ok, value = r.GetUserInputs(namespace, 1, label, tostring(current or base))
     bridge.restoreFocus()
     if not ok then return end
     local number = tonumber(value)
@@ -604,20 +791,29 @@ local function adjustVelocity(context, command, bridge)
       return
     end
     if r.EnumProjects(-1) ~= project or selectedTrack(project) ~= track
+        or r.GetPlayStateEx(project) ~= 0
+        or (scope and not r.ValidatePtr2(project, scope.take, "MediaItem_Take*"))
         or math.abs(r.GetCursorPositionEx(project) - time) >= epsilon then
       speak("The step position changed. Set velocity again.")
       return
     end
     change = {value = number}
   else
-    change = {delta = command == "velocityUp" and 10 or -10}
+    change = {delta = (command == "velocityUp" or command == "focusUp") and 10 or -10}
   end
-  if current then
+  if fixed then
+    local value = change.value or clampVelocity(fixed + change.delta)
+    saveFixedVelocity(context, track, value)
+    speak("Fixed track velocity " .. value .. ".", "velocity")
+    local notes, _, item = notesAtCursor(context, track, time)
+    for _, note in ipairs(notes) do note.velocity = value end
+    previewGroup(context, track, item, notes)
+  elseif current then
     local _, errorMessage, _, matched, lowest, highest, notes = editNotes(context, track, time, nil, change)
     if errorMessage then report(context, errorMessage); return end
     if matched > 0 then
       local values = lowest == highest and tostring(lowest) or (lowest .. " to " .. highest)
-      report(context, "Velocity " .. values .. ". ")
+      report(context, "Velocity " .. values .. ". ", "velocity")
       if take and r.GetMediaItemInfo_Value(r.GetMediaItemTake_Item(take), "B_MUTE") == 0 then
         playNotes(project, track, notes)
       end
@@ -625,13 +821,163 @@ local function adjustVelocity(context, command, bridge)
   else
     local value = change.value or clampVelocity(base + change.delta)
     context.pendingVelocity = {track = track, time = time, value = value}
-    report(context, "Velocity " .. value .. " for the next notes at this position. ")
+    report(context, "Velocity " .. value .. " for the next notes at this position. ", "velocity")
   end
+end
+
+local function toggleFixedVelocity(context, track)
+  if not track then speak("Select one track first."); return end
+  local guid = r.GetTrackGUID(track)
+  local saved = context.fixedVelocities[guid]
+  if saved and saved > 0 then
+    saveFixedVelocity(context, track, -saved)
+    speak("Fixed velocity off for this track.", "velocity")
+  else
+    local value = saved and -saved or context.lastVelocity or 96
+    saveFixedVelocity(context, track, value)
+    speak("Fixed velocity on for this track. Velocity " .. value .. ".", "velocity")
+  end
+end
+
+local function bezierCoordinate(control, t)
+  local inverse = 1 - t
+  return 3 * control * inverse * inverse * t + 3 * (1 - control) * inverse * t * t + t^3
+end
+
+local function neutralBezier(progress)
+  if progress == 0 or progress == 1 then return progress end
+  -- These control points match a two-point REAPER envelope at zero tension.
+  local low, high = 0, 1
+  for _ = 1, 24 do
+    local middle = (low + high) / 2
+    if bezierCoordinate(0.25, middle) < progress then low = middle else high = middle end
+  end
+  return bezierCoordinate(0.125, (low + high) / 2)
+end
+
+-- The shape numbers follow REAPER's envelope point shapes.
+local velocityCurves = {
+  [0] = function(t) return t end,
+  function(t) return t == 1 and 1 or 0 end,
+  function(t) return t * t * (3 - 2 * t) end,
+  function(t) return 1 - (1 - t)^3 end,
+  function(t) return t^3 end,
+  neutralBezier,
+}
+
+local function fadeDuration(project, mode, text)
+  if mode == "time" then
+    local whole, fraction = text:match("^(%d+)%.(%d%d?%d?)$")
+    local seconds = whole and tonumber(whole .. "." .. fraction) or tonumber(text:match("^%d+$"))
+    if not seconds or seconds <= 0 or seconds > 8640000 then
+      return nil, "Enter a positive duration in seconds, such as 00.500."
+    end
+    return function(take, first, itemEnd)
+      local start = r.MIDI_GetProjTimeFromPPQPos(take, first)
+      local length = math.min(seconds, itemEnd - start)
+      return function(onset)
+        return (r.MIDI_GetProjTimeFromPPQPos(take, onset) - start) / length
+      end
+    end
+  end
+  local bars, beats, ticks = text:match("^(%d+)%.(%d+)%.(%d+)$")
+  bars, beats, ticks = tonumber(bars), tonumber(beats), tonumber(ticks)
+  if not bars or bars + beats + ticks == 0 or math.max(bars, beats, ticks) > 1000000 then
+    return nil, "Enter a positive duration in bars, beats and ticks, such as 1.3.80."
+  end
+  return function(take, first, itemEnd)
+    local start = r.MIDI_GetProjQNFromPPQPos(take, first)
+    local time = r.MIDI_GetProjTimeFromPPQPos(take, first)
+    local beat, measure = r.TimeMap2_timeToBeats(project, time)
+    local ending = r.TimeMap2_beatsToTime(project, beat + beats, measure + bars)
+    local target = r.TimeMap2_timeToQN(project, ending) + ticks / ticksPerQuarter()
+    local length = math.min(target, r.TimeMap2_timeToQN(project, itemEnd)) - start
+    return function(onset) return (r.MIDI_GetProjQNFromPPQPos(take, onset) - start) / length end
+  end
+end
+
+local function crescendo(context, track, time, bridge)
+  local scope = context.itemScope
+  local take = scope and scope.take or (track and scanTrack(context, track, time).take)
+  if not take then speak("No MIDI item here."); return end
+  local layer = scope and scope.layer
+  if not scope and context.noteFocus then
+    local notes = notesAtCursor(context, track, time)
+    local index = focusedIndex(context, notes, take, time)
+    if not index then speak("The focused note changed. Select it again."); return end
+    layer = notes[index]
+  end
+  if not r.VMKStep_CrescendoDialog then
+    speak("Close and reopen REAPER to load the velocity crescendo dialog.")
+    return
+  end
+  local fields = r.VMKStep_CrescendoDialog()
+  bridge.restoreFocus()
+  if not fields or fields == "" then return end
+  local start, final, shape, mode, duration = fields:match("^(%d+),(%d+),(%d+),(%a+),%s*(.-)%s*$")
+  start, final, shape = tonumber(start), tonumber(final), tonumber(shape)
+  if not (start and final and shape and velocityCurves[shape]
+      and start >= 1 and start <= 127 and final >= 1 and final <= 127) then
+    return
+  end
+  if r.EnumProjects(-1) ~= context.project or r.GetPlayStateEx(context.project) ~= 0
+      or track ~= selectedTrack(context.project) or not r.ValidatePtr2(context.project, take, "MediaItem_Take*")
+      or math.abs(r.GetCursorPositionEx(context.project) - time) >= epsilon then
+    speak("The step position changed. Open Velocity crescendo again.")
+    return
+  end
+  local durationFunction
+  if duration ~= "" then
+    local problem
+    durationFunction, problem = fadeDuration(context.project, mode, duration)
+    if problem then speak(problem); return end
+  end
+  local focus = context.noteFocus
+  context.itemScope = {take = take, item = r.GetMediaItemTake_Item(take), track = track, layer = layer}
+  context.noteFocus = nil
+  local _, problem, _, matched = editNotes(context, track, time, nil,
+    {start = start, final = final, curve = velocityCurves[shape], duration = durationFunction})
+  context.itemScope, context.noteFocus = scope, focus
+  speak(problem or (matched > 0 and ("Velocity curve applied to " .. matched .. " notes.")
+    or "No notes in this scope."), problem and "warning" or "velocity")
+end
+
+local function deleteSelectedItem(context, scope)
+  local item, project = scope.item, context.project
+  local saved
+  if not context.created[item] then
+    local ok, chunk = r.GetItemStateChunk(item, "", false)
+    if not ok then return "Could not preserve the item for Escape. ", true end
+    saved = {track = scope.track, chunk = chunk, originals = {}}
+    for index = 0, r.CountTakes(item) - 1 do
+      local take = r.GetTake(item, index)
+      local snapshot = context.original[take]
+      if snapshot then
+        local read, bytes = r.MIDI_GetAllEvts(take, "")
+        if not read or bytes ~= snapshot.after then
+          return "This take was edited outside Step Entry. Pause or cancel before continuing. ", true
+        end
+        saved.originals[index] = snapshot.bytes
+      end
+    end
+  end
+  r.Undo_BeginBlock2(project)
+  local removed = r.DeleteTrackMediaItem(scope.track, item)
+  r.Undo_EndBlock2(project, "Delete selected MIDI item", 4)
+  if not removed then return "Could not delete the selected MIDI item. ", true end
+  if saved then context.deleted[#context.deleted + 1] = saved end
+  for take, snapshot in pairs(context.original) do
+    if snapshot.item == item then context.original[take] = nil end
+  end
+  context.created[item] = nil
+  context.itemScope = nil
+  r.UpdateArrange()
+  return "Deleted MIDI item. "
 end
 
 local function cancelEdits(context)
   local project = context.project
-  if not next(context.original) and not next(context.created) then return true end
+  if not next(context.original) and not next(context.created) and #context.deleted == 0 then return true end
   local restored = true
   r.Undo_BeginBlock2(project)
   for take, snapshot in pairs(context.original) do
@@ -648,6 +994,19 @@ local function cancelEdits(context)
   for item in pairs(context.created) do
     if r.ValidatePtr2(project, item, "MediaItem*") and
         not r.DeleteTrackMediaItem(r.GetMediaItemTrack(item), item) then
+      restored = false
+    end
+  end
+  for _, saved in ipairs(context.deleted) do
+    local item = r.ValidatePtr2(project, saved.track, "MediaTrack*") and r.AddMediaItemToTrack(saved.track)
+    if item and r.SetItemStateChunk(item, saved.chunk, false) then
+      for index, bytes in pairs(saved.originals) do
+        local take = r.GetTake(item, index)
+        if not take or not r.MIDI_SetAllEvts(take, bytes) then restored = false end
+      end
+      r.UpdateItemInProject(item)
+    else
+      if item then r.DeleteTrackMediaItem(saved.track, item) end
       restored = false
     end
   end
@@ -671,6 +1030,39 @@ local function selectMode(context, choice)
   r.SetExtState(namespace, "divisions", tostring(context.divisions), true)
 end
 
+local function popup(title, labels, bridge)
+  local options = table.concat(labels, "|")
+  local choice
+  if r.VMKStep_TitledMenu then
+    choice = r.VMKStep_TitledMenu(title, options)
+  else
+    gfx.init(title, 0, 0)
+    gfx.x, gfx.y = 0, 0
+    choice = gfx.showmenu("#" .. title .. "|" .. options) - 1
+    gfx.quit()
+  end
+  bridge.restoreFocus()
+  return choice
+end
+
+local function showSpeechMenu(bridge)
+  local labels = {}
+  for index, category in ipairs(speechCategories) do
+    labels[index] = (speechEnabled(category.key) and "!" or "") .. category.label
+  end
+  local choice = popup("Osara Speech Feedback Menu", labels, bridge)
+  local selected = speechCategories[choice]
+  if not selected then return end
+
+  local muted = {}
+  local enable = not speechEnabled(selected.key)
+  for _, category in ipairs(speechCategories) do
+    local checked = category == selected and enable or category ~= selected and speechEnabled(category.key)
+    if not checked then muted[#muted + 1] = category.key end
+  end
+  r.SetExtState(namespace, "muted speech", table.concat(muted, "|"), true)
+end
+
 local function showMenu(context, bridge)
   local labels = {}
   local entries = context.shapeMode and shapes or subdivisionOrder
@@ -680,11 +1072,7 @@ local function showMenu(context, bridge)
     local label = context.shapeMode and entry.label or modes[entry].label
     labels[index] = (selected and "!" or "") .. label
   end
-  gfx.init(namespace .. " auto-advance", 0, 0)
-  gfx.x, gfx.y = 0, 0
-  local choice = gfx.showmenu(table.concat(labels, "|"))
-  gfx.quit()
-  bridge.restoreFocus()
+  local choice = popup(context.shapeMode and "Note Duration Menu" or "Subdivision Duration Menu", labels, bridge)
   if entries[choice] then
     if context.shapeMode then
       context.shape = choice
@@ -692,7 +1080,7 @@ local function showMenu(context, bridge)
     else
       selectMode(context, entries[choice])
     end
-    report(context, advanceDescription(context) .. ". ")
+    report(context, advanceDescription(context) .. ". ", "mode")
   end
 end
 
@@ -703,30 +1091,63 @@ local function execute(context, command, bridge)
     context.shapeMode = not context.shapeMode
     r.SetExtState(namespace, "shape mode", context.shapeMode and "1" or "0", true)
     report(context, (context.shapeMode and "Note duration mode. " or "Subdivision mode. ")
-      .. advanceDescription(context) .. ". ")
+      .. advanceDescription(context) .. ". ", "mode")
   elseif command == "switch" then
     if context.shapeMode then
       context.shapeAdvance = not context.shapeAdvance
       r.SetExtState(namespace, "shape advance", context.shapeAdvance and "1" or "0", true)
-      report(context, advanceDescription(context) .. ". ")
+      report(context, advanceDescription(context) .. ". ", "mode")
       return
     end
     local nextMode = context.divisions == 8 and 5 or 4
     context.divisions = modes[nextMode].divisions
     if modes[context.mode].divisions then selectMode(context, nextMode) end
     r.SetExtState(namespace, "divisions", tostring(context.divisions), true)
-    report(context, context.divisions .. " subdivisions per bar. ")
+    report(context, context.divisions .. " subdivisions per bar. ", "mode")
+  elseif command == "selectItem" then
+    toggleItemScope(context, selectedTrack(context.project), r.GetCursorPositionEx(context.project))
+  elseif command == "fixedVelocity" then
+    toggleFixedVelocity(context, selectedTrack(context.project))
+  elseif command == "crescendo" then
+    crescendo(context, selectedTrack(context.project), r.GetCursorPositionEx(context.project), bridge)
+  elseif command == "transposeDown" or command == "transposeUp"
+      or command == "octaveDown" or command == "octaveUp" then
+    local track, time = selectedTrack(context.project), r.GetCursorPositionEx(context.project)
+    local amount = ({transposeDown = -1, transposeUp = 1, octaveDown = -12, octaveUp = 12})[command]
+    local count, problem, _, _, _, _, notes = editNotes(context, track, time, nil, {transpose = amount})
+    local direction = amount < 0 and " down " or " up "
+    local interval = math.abs(amount) == 12 and "one octave. " or "one semitone. "
+    local message = count > 0 and ("Transposed " .. count .. (count == 1 and " note" or " notes")
+      .. direction .. interval) or "No notes in this scope. "
+    report(context, problem or message, problem and "warning" or "notes")
+    if count > 0 then
+      local item = context.itemScope and context.itemScope.item
+        or context.lastItem
+      if r.GetMediaItemInfo_Value(item, "B_MUTE") == 0 then playNotes(context.project, track, notes) end
+    end
   elseif command == "focusUp" or command == "focusDown" then
-    cycleNote(context, command == "focusDown" and 1 or -1)
+    local direction = command == "focusDown" and 1 or -1
+    if context.itemScope then
+      cycleItemLayer(context, direction)
+    elseif fixedVelocity(context, selectedTrack(context.project)) then
+      adjustVelocity(context, command, bridge)
+    else
+      cycleNote(context, direction)
+    end
   elseif command == "velocityUp" or command == "velocityDown" or command == "setVelocity" then
     adjustVelocity(context, command, bridge)
   elseif command == "delete" then
+    if context.itemScope and not context.itemScope.layer then
+      local message, problem = deleteSelectedItem(context, context.itemScope)
+      report(context, message, problem and "warning" or "notes")
+      return
+    end
     local deleted, errorMessage = editNotes(context, selectedTrack(context.project),
       r.GetCursorPositionEx(context.project))
     local message = deleted == 1 and "Deleted 1 note. "
       or deleted > 1 and string.format("Deleted %d notes. ", deleted)
-      or "No notes start here. "
-    report(context, errorMessage or message)
+      or "No notes in this scope. "
+    report(context, errorMessage or message, errorMessage and "warning" or "notes")
   else
     local movement, direction = command:match("^(%a+) (%-?1)$")
     if movement then
@@ -737,7 +1158,7 @@ local function execute(context, command, bridge)
   end
 end
 
-local function newSession()
+local function newSession(fixedVelocities)
   local project = r.EnumProjects(-1)
   if r.GetPlayStateEx(project) ~= 0 then
     speak("Stop the transport before starting step recording.")
@@ -753,7 +1174,7 @@ local function newSession()
     shapeMode = setting("shape mode", 0) == 1,
     shapeAdvance = setting("shape advance", 1) == 1,
     exactTick = mode == 3 and setting("shape mode", 0) ~= 1,
-    lastItems = {},
+    lastItems = {}, deleted = {}, fixedVelocities = fixedVelocities,
   }
   local observedTrack = selectedTrack(project)
   if not observedTrack then
@@ -769,7 +1190,7 @@ local function newSession()
   context.lastItem = r.GetMediaItemTake_Item(take)
   context.lastItems[observedTrack] = context.lastItem
   report(context, (startMessage or "") .. "Step recording started. "
-    .. advanceDescription(context) .. ". ")
+    .. (speechEnabled("mode") and advanceDescription(context) .. ". " or ""), "session")
   local lastSequence = r.MIDI_GetRecentInputEvent(0)
   local chord
 
@@ -778,6 +1199,10 @@ local function newSession()
     local track = selectedTrack(project)
     local moved = math.abs(time - observedTime) >= epsilon
     local changedTrack = track ~= observedTrack
+    local scope = context.itemScope
+    if scope and (scope.track ~= track or not r.ValidatePtr2(project, scope.take, "MediaItem_Take*")) then
+      context.itemScope = nil
+    end
     if moved or changedTrack or force then
       local prefix
       if changedTrack then
@@ -795,7 +1220,7 @@ local function newSession()
           and modes[context.mode].movement == "tick")
         audition(context, track, time)
       end
-      report(context, prefix)
+      report(context, prefix, track and "track" or "warning")
     end
   end
 
@@ -822,7 +1247,7 @@ local function newSession()
       or "Those notes are already here. "
     observedTime = r.GetCursorPositionEx(project)
     observedTrack = selectedTrack(project)
-    report(context, errorMessage or (prefix or "") .. message)
+    report(context, errorMessage or (prefix or "") .. message, errorMessage and "warning" or "notes")
   end
 
   local function receive(status, pitch, velocity)
@@ -883,7 +1308,7 @@ local function newSession()
     observe = observe,
     finish = function() finishChord(false) end,
     commit = function()
-      context.original, context.created, context.pendingVelocity = {}, {}, nil
+      context.original, context.created, context.deleted, context.pendingVelocity = {}, {}, {}, nil
     end,
     stop = function()
       if r.EnumProjects(-1) ~= project then return false end
@@ -896,7 +1321,7 @@ local function newSession()
       end
       if not item or not r.ValidatePtr2(project, item, "MediaItem*") then return false end
       r.SetEditCurPos2(project, r.GetMediaItemInfo_Value(item, "D_POSITION"), true, false)
-      report(context, "Step recording stopped. Start of MIDI item. ")
+      report(context, "Step recording stopped. Start of MIDI item. ", "session")
       return true
     end,
     cancel = function()
@@ -915,7 +1340,77 @@ local commands = {
   "toggle", "bar -1", "bar 1", "tick -1", "tick 1",
   "subdivision -1", "subdivision 1", "switch", "menu", "delete", "cancel",
   "switchMode", "stop", "velocityUp", "velocityDown", "setVelocity", "focusUp", "focusDown", "help",
+  "fixedVelocity", "selectItem", "transposeDown", "transposeUp", "crescendo", "octaveDown", "octaveUp", "speechMenu",
 }
+
+local liveFXName = "Accessible MIDI Step Entry - Fixed velocity"
+local inputFX = 0x1000000
+
+local function findLiveFX(track)
+  for index = 0, r.TrackFX_GetRecCount(track) - 1 do
+    local fx = inputFX + index
+    local ok, name = r.TrackFX_GetNamedConfigParm(track, fx, "renamed_name")
+    if ok and name == liveFXName then return fx end
+  end
+end
+
+local function clearSavedLiveFX(project)
+  for index = 0, r.CountTracks(project) - 1 do
+    local track = r.GetTrack(project, index)
+    local fx = findLiveFX(track)
+    while fx and r.TrackFX_Delete(track, fx) do fx = findLiveFX(track) end
+  end
+end
+
+local function liveVelocityController(fixedVelocities)
+  local project, track, guid, applied
+  local function clear()
+    if track and guid and r.ValidatePtr2(project, track, "MediaTrack*") then
+      local fx = findLiveFX(track)
+      if fx and r.TrackFX_GetFXGUID(track, fx) == guid then r.TrackFX_Delete(track, fx) end
+    end
+    project, track, guid, applied = nil, nil, nil, nil
+  end
+  local function update(nextProject, nextTrack)
+    local input = nextTrack and math.floor(r.GetMediaTrackInfo_Value(nextTrack, "I_RECINPUT"))
+    local desired = input and input >= 0 and (input & 4096) ~= 0
+      and fixedVelocities[r.GetTrackGUID(nextTrack)]
+    if desired and desired <= 0 then desired = nil end
+    if nextProject ~= project or nextTrack ~= track or not desired then clear() end
+    if not desired then return end
+    project, track = nextProject, nextTrack
+    local fx = findLiveFX(track)
+    if not fx then
+      if applied == false then return end
+      fx = r.TrackFX_AddByName(track, "JS:midi/midi_velocitycontrol", true, -1)
+      if fx < 0 then
+        applied = false
+        speak("Live fixed velocity needs REAPER's MIDI Velocity Control input effect.")
+        return
+      end
+      fx = fx | inputFX
+      if not r.TrackFX_SetNamedConfigParm(track, fx, "renamed_name", liveFXName) then
+        r.TrackFX_Delete(track, fx)
+        applied = false
+        speak("Could not identify the live fixed velocity input effect.")
+        return
+      end
+      applied = nil
+    end
+    local fxGUID = r.TrackFX_GetFXGUID(track, fx)
+    if guid ~= fxGUID or applied ~= desired then
+      guid = fxGUID
+      if not (r.TrackFX_SetParam(track, fx, 2, desired) and r.TrackFX_SetParam(track, fx, 3, desired)) then
+        clear()
+        project, track, applied = nextProject, nextTrack, false
+        speak("Could not set live fixed velocity.")
+        return
+      end
+      applied = desired
+    end
+  end
+  return update, clear
+end
 
 local function showHelp(bridge)
   bridge.showHelp()
@@ -924,12 +1419,20 @@ end
 
 function engine.run(bridge)
   local session, pausedSession
+  local fixedVelocities = {}
+  for guid, value in r.GetExtState(namespace, "fixed velocities"):gmatch("({[%x%-]+})=(%-?%d+)") do
+    value = tonumber(value)
+    if value ~= 0 and math.abs(value) <= 127 then fixedVelocities[guid] = value end
+  end
+  local updateLiveVelocity, clearLiveVelocity = liveVelocityController(fixedVelocities)
+  local activeProject
+  r.atexit(clearLiveVelocity)
   local refreshAt = 0
   local missingAudioReported = false
-  local function pause(message)
+  local function pause(message, category)
     session = nil
     bridge.disableEditing()
-    speak(message)
+    speak(message, category or "session")
   end
 
   local placeholders = {}
@@ -941,6 +1444,14 @@ function engine.run(bridge)
   local tick
   local function loop()
     if r.GetExtState(namespace, "uninstall") == "1" then return end
+    local currentProject = r.EnumProjects(-1)
+    local currentTrack = selectedTrack(currentProject)
+    if currentProject ~= activeProject then
+      clearLiveVelocity()
+      clearSavedLiveFX(currentProject)
+      activeProject = currentProject
+    end
+    updateLiveVelocity(currentProject, currentTrack)
     if bridge.refreshControls and r.time_precise() >= refreshAt then
       bridge.refreshControls()
       refreshAt = r.time_precise() + 0.25
@@ -960,7 +1471,9 @@ function engine.run(bridge)
     -- poll() returns one of its supplied placeholders for each command index.
     local index = takeCommand()
     while index > 0 do
-      if commands[index] == "help" then
+      if commands[index] == "speechMenu" then
+        showSpeechMenu(bridge)
+      elseif commands[index] == "help" then
         showHelp(bridge)
       elseif index == 1 then
         if session then
@@ -969,7 +1482,7 @@ function engine.run(bridge)
           pausedSession = session
           pause("Step recording paused.")
         else
-          session = newSession()
+          session = newSession(fixedVelocities)
           if session then
             pausedSession = nil
             bridge.enableEditing()
@@ -983,18 +1496,23 @@ function engine.run(bridge)
         local restored = session.cancel()
         pausedSession = nil
         pause(restored and "Step recording canceled. Session edits reverted."
-          or "Step recording canceled. Some MIDI changes could not be restored.")
+          or "Step recording canceled. Some MIDI changes could not be restored.",
+          restored and "session" or "warning")
       elseif commands[index] == "stop" then
         local target = session or pausedSession
         if target then
           if session then session.finish(); session.commit() end
           session, pausedSession = nil, nil
           bridge.disableEditing()
-          if not target.stop() then speak("Step recording stopped. No MIDI item to return to.") end
+          if not target.stop() then speak("Step recording stopped. No MIDI item to return to.", "session") end
         end
       elseif session then
         session.command(commands[index], bridge)
+      elseif commands[index] == "fixedVelocity" then
+        toggleFixedVelocity({fixedVelocities = fixedVelocities}, selectedTrack(r.EnumProjects(-1)))
       end
+      local project = r.EnumProjects(-1)
+      if project == activeProject then updateLiveVelocity(project, selectedTrack(project)) end
       index = takeCommand()
     end
 

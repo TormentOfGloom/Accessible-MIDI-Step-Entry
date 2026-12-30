@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "reaper_plugin.h"
+#include <commctrl.h>
 
 #include <algorithm>
 #include <array>
@@ -278,6 +279,270 @@ bool playProjectClick(ReaProject* project, int voice, const char* input, const c
     std::make_unique<OneShot>(std::move(click), duration), 1.0);
 }
 
+enum CurveControl { StartVelocity = 101, FinalVelocity, CurveShape, BeatMode, TimeMode, DurationLabel, Duration };
+struct CurveDialogState {
+  bool timeMode = false;
+  std::array<wchar_t, 48> beats{};
+  std::array<wchar_t, 48> seconds{};
+  std::string result;
+};
+
+HWND addCurveControl(HWND dialog, const wchar_t* type, const wchar_t* text, DWORD style,
+    int id, int left, int top, int width, int height, DWORD exStyle = 0) {
+  RECT rect{left, top, left + width, top + height};
+  MapDialogRect(dialog, &rect);
+  HWND control = CreateWindowExW(exStyle, type, text, WS_CHILD | WS_VISIBLE | style,
+    rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+    dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+  if (control) {
+    SendMessageW(control, WM_SETFONT, SendMessageW(dialog, WM_GETFONT, 0, 0), TRUE);
+  }
+  return control;
+}
+
+void updateDurationMode(HWND dialog, CurveDialogState& state, bool timeMode) {
+  auto& oldValue = state.timeMode ? state.seconds : state.beats;
+  GetDlgItemTextW(dialog, Duration, oldValue.data(), static_cast<int>(oldValue.size()));
+  state.timeMode = timeMode;
+  CheckRadioButton(dialog, BeatMode, TimeMode, timeMode ? TimeMode : BeatMode);
+  SetDlgItemTextW(dialog, DurationLabel, timeMode
+    ? L"&Duration in seconds.milliseconds (e.g. 00.500; blank uses all notes)"
+    : L"&Duration in bars.beats.ticks (e.g. 1.3.80; blank uses all notes)");
+  SetDlgItemTextW(dialog, Duration, (timeMode ? state.seconds : state.beats).data());
+}
+
+INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM param) {
+  if (message == WM_INITDIALOG) {
+    auto* state = reinterpret_cast<CurveDialogState*>(param);
+    SetWindowLongPtrW(dialog, DWLP_USER, param);
+    SetWindowTextW(dialog, L"Velocity crescendo");
+    addCurveControl(dialog, L"STATIC", L"&Start velocity (1 to 127)", WS_GROUP, -1, 8, 9, 115, 10);
+    HWND start = addCurveControl(dialog, L"EDIT", L"40", WS_TABSTOP | ES_NUMBER, StartVelocity,
+      129, 7, 45, 14, WS_EX_CLIENTEDGE);
+    addCurveControl(dialog, L"STATIC", L"&Final velocity (1 to 127)", WS_GROUP, -1, 8, 28, 115, 10);
+    addCurveControl(dialog, L"EDIT", L"110", WS_TABSTOP | ES_NUMBER, FinalVelocity,
+      129, 26, 45, 14, WS_EX_CLIENTEDGE);
+    addCurveControl(dialog, L"STATIC", L"&Curve shape", WS_GROUP, -1, 8, 47, 115, 10);
+    HWND shape = addCurveControl(dialog, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+      CurveShape, 129, 45, 115, 92);
+    for (auto name : {L"Linear", L"Square", L"Slow start/end", L"Fast start", L"Fast end", L"Bezier"}) {
+      SendMessageW(shape, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+    }
+    SendMessageW(shape, CB_SETCURSEL, 0, 0);
+    addCurveControl(dialog, L"STATIC", L"Duration unit", WS_GROUP, -1, 8, 65, 115, 10);
+    addCurveControl(dialog, L"BUTTON", L"&Beats", WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON,
+      BeatMode, 129, 62, 55, 15);
+    addCurveControl(dialog, L"BUTTON", L"&Time", BS_AUTORADIOBUTTON, TimeMode, 187, 62, 55, 15);
+    addCurveControl(dialog, L"STATIC", L"", WS_GROUP, DurationLabel, 8, 81, 240, 12);
+    HWND duration = addCurveControl(dialog, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL,
+      Duration, 8, 94, 100, 14, WS_EX_CLIENTEDGE);
+    SendMessageW(duration, EM_LIMITTEXT, state->beats.size() - 1, 0);
+    updateDurationMode(dialog, *state, false);
+    addCurveControl(dialog, L"BUTTON", L"OK", WS_GROUP | WS_TABSTOP | BS_DEFPUSHBUTTON,
+      IDOK, 129, 119, 55, 14);
+    addCurveControl(dialog, L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
+      IDCANCEL, 189, 119, 55, 14);
+    SendMessageW(dialog, DM_SETDEFID, IDOK, 0);
+    SetFocus(start);
+    SendMessageW(start, EM_SETSEL, 0, -1);
+    return FALSE;
+  }
+  if (message == WM_COMMAND) {
+    auto* state = reinterpret_cast<CurveDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    switch (LOWORD(wParam)) {
+      case BeatMode:
+      case TimeMode:
+        updateDurationMode(dialog, *state, LOWORD(wParam) == TimeMode);
+        return TRUE;
+      case IDOK: {
+        const auto readVelocity = [dialog](int id) {
+          HWND edit = GetDlgItem(dialog, id);
+          const int length = GetWindowTextLengthW(edit);
+          if (length < 1 || length > 3) return 0;
+          wchar_t text[4]{};
+          GetWindowTextW(edit, text, 4);
+          int value = 0;
+          for (int index = 0; index < length; ++index) {
+            if (text[index] < L'0' || text[index] > L'9') return 0;
+            value = value * 10 + text[index] - L'0';
+          }
+          return value <= 127 ? value : 0;
+        };
+        const int start = readVelocity(StartVelocity);
+        const int final = readVelocity(FinalVelocity);
+        if (!start || !final) {
+          MessageBeep(MB_OK);
+          HWND invalid = GetDlgItem(dialog, !start ? StartVelocity : FinalVelocity);
+          SetFocus(invalid);
+          SendMessageW(invalid, EM_SETSEL, 0, -1);
+          return TRUE;
+        }
+        const auto shape = SendDlgItemMessageW(dialog, CurveShape, CB_GETCURSEL, 0, 0);
+        wchar_t duration[48]{};
+        GetDlgItemTextW(dialog, Duration, duration, 48);
+        char utf8[192]{};
+        WideCharToMultiByte(CP_UTF8, 0, duration, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        state->result = std::to_string(start) + "," + std::to_string(final) + ","
+          + std::to_string(shape) + "," + (state->timeMode ? "time," : "beats,") + utf8;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+      }
+      case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+const char* showCrescendoDialog() {
+  struct DialogTemplate {
+    DLGTEMPLATE dialog;
+    WORD menu, windowClass, title, pointSize;
+    wchar_t font[13];
+  };
+  alignas(DWORD) DialogTemplate layout{};
+  layout.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
+  layout.dialog.cx = 252;
+  layout.dialog.cy = 142;
+  layout.pointSize = 9;
+  wcscpy_s(layout.font, L"Segoe UI");
+  CurveDialogState state;
+  static std::string response;
+  const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog,
+    GetActiveWindow(), curveDialog, reinterpret_cast<LPARAM>(&state));
+  response = result == IDOK ? std::move(state.result) : "";
+  return response.c_str();
+}
+
+void* crescendoDialogArgs(void**, int) {
+  return const_cast<char*>(showCrescendoDialog());
+}
+
+std::wstring menuText(const char* utf8, int length) {
+  const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, length, nullptr, 0);
+  if (size <= 0) return {};
+  std::wstring title(size, L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, length, title.data(), size);
+  return title;
+}
+
+struct TitledMenu {
+  struct Option { std::wstring label; bool checked; };
+  std::wstring title;
+  std::vector<Option> options;
+  HWND list = nullptr;
+};
+
+constexpr int menuListId = 201;
+
+void selectMenuItem(HWND dialog, HWND list, int index) {
+  if (list && index >= 0) EndDialog(dialog, index + 1);
+}
+
+INT_PTR CALLBACK titledMenuDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM param) {
+  if (message == WM_INITDIALOG) {
+    auto& menu = *reinterpret_cast<TitledMenu*>(param);
+    SetWindowLongPtrW(dialog, DWLP_USER, param);
+    SetWindowTextW(dialog, menu.title.c_str());
+    RECT area{};
+    GetClientRect(dialog, &area);
+    constexpr int padding = 6;
+    menu.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER
+        | LVS_SHOWSELALWAYS,
+      padding, padding, area.right - 2 * padding, area.bottom - 2 * padding,
+      dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(menuListId)),
+      GetModuleHandleW(nullptr), nullptr);
+    if (!menu.list) { EndDialog(dialog, 0); return TRUE; }
+    SendMessageW(menu.list, WM_SETFONT, SendMessageW(dialog, WM_GETFONT, 0, 0), TRUE);
+    ListView_SetExtendedListViewStyle(menu.list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    LVCOLUMNW column{};
+    column.mask = LVCF_WIDTH;
+    RECT listArea{};
+    GetClientRect(menu.list, &listArea);
+    column.cx = listArea.right - GetSystemMetrics(SM_CXVSCROLL);
+    SendMessageW(menu.list, LVM_INSERTCOLUMNW, 0, reinterpret_cast<LPARAM>(&column));
+
+    int selected = -1;
+    for (size_t index = 0; index < menu.options.size(); ++index) {
+      auto& option = menu.options[index];
+      LVITEMW entry{};
+      entry.mask = LVIF_TEXT;
+      entry.iItem = static_cast<int>(index);
+      entry.pszText = option.label.data();
+      SendMessageW(menu.list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&entry));
+      ListView_SetCheckState(menu.list, entry.iItem, option.checked);
+      if (option.checked && selected < 0) selected = entry.iItem;
+    }
+    selected = std::max(0, selected);
+    ListView_SetItemState(menu.list, selected, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(menu.list, selected, FALSE);
+    SetFocus(menu.list);
+    return FALSE;
+  }
+  auto* menu = reinterpret_cast<TitledMenu*>(GetWindowLongPtrW(dialog, DWLP_USER));
+  if (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL) {
+    EndDialog(dialog, 0);
+    return TRUE;
+  }
+  if (!menu || !menu->list) return FALSE;
+  if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+    selectMenuItem(dialog, menu->list, ListView_GetNextItem(menu->list, -1, LVNI_SELECTED));
+    return TRUE;
+  }
+  if (message == WM_NOTIFY && reinterpret_cast<NMHDR*>(param)->hwndFrom == menu->list) {
+    const auto code = reinterpret_cast<NMHDR*>(param)->code;
+    if (code == NM_CLICK) {
+      selectMenuItem(dialog, menu->list, reinterpret_cast<NMITEMACTIVATE*>(param)->iItem);
+    } else if (code == NM_RETURN) {
+      selectMenuItem(dialog, menu->list, ListView_GetNextItem(menu->list, -1, LVNI_SELECTED));
+    } else if (code == LVN_KEYDOWN && reinterpret_cast<NMLVKEYDOWN*>(param)->wVKey == VK_SPACE) {
+      selectMenuItem(dialog, menu->list, ListView_GetNextItem(menu->list, -1, LVNI_SELECTED));
+    }
+  }
+  return FALSE;
+}
+
+int showTitledMenu(const char* title, const char* options) {
+  if (!title || !options || !*options) return 0;
+  TitledMenu menu;
+  menu.title = menuText(title, static_cast<int>(std::strlen(title)));
+  if (menu.title.empty()) return 0;
+  for (const char* first = options; *first;) {
+    const char* last = std::strchr(first, '|');
+    const bool checked = *first == '!';
+    const char* label = first + checked;
+    const int length = static_cast<int>(last ? last - label : std::strlen(label));
+    menu.options.push_back({menuText(label, length), checked});
+    if (!last) break;
+    first = last + 1;
+  }
+
+  INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+  if (!InitCommonControlsEx(&controls)) return 0;
+  struct MenuTemplate {
+    DLGTEMPLATE dialog;
+    WORD menu, windowClass, title, pointSize;
+    wchar_t font[13];
+  };
+  alignas(DWORD) MenuTemplate layout{};
+  layout.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
+  layout.dialog.cx = 200;
+  layout.dialog.cy = static_cast<short>(menu.options.size() * 11 + 12);
+  layout.pointSize = 9;
+  wcscpy_s(layout.font, L"Segoe UI");
+  const auto selection = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog,
+    GetActiveWindow(), titledMenuDialog, reinterpret_cast<LPARAM>(&menu));
+  return selection > 0 ? static_cast<int>(selection) : 0;
+}
+
+void* titledMenuArgs(void** args, int count) {
+  const int selected = count == 2
+    ? showTitledMenu(static_cast<const char*>(args[0]), static_cast<const char*>(args[1])) : 0;
+  return reinterpret_cast<void*>(static_cast<INT_PTR>(selected));
+}
+
 bool playNotes(ReaProject* project, MediaTrack* track, const char* encoded) {
   if (!project || enumProjects(-1, nullptr, 0) != project || !track
       || !validPointer(project, track, "MediaTrack*") || !encoded) return false;
@@ -322,7 +587,18 @@ const char notesDef[] = "bool\0ReaProject*,MediaTrack*,const char*\0project,trac
   "Preview MIDI notes through the track. Pass hex triples of channel, pitch, and velocity.";
 
 
+const char crescendoDialogDef[] = "const char*\0\0\0Show the accessible velocity crescendo dialog.";
+
+const char titledMenuDef[] = "int\0const char*,const char*\0title,options\0"
+  "Show a titled keyboard menu. Separate options with | and prefix checked options with !.";
+
 void registerFunctions(bool add) {
+  registerAPI(add ? "API_VMKStep_TitledMenu" : "-API_VMKStep_TitledMenu", reinterpret_cast<void*>(showTitledMenu));
+  registerAPI(add ? "APIdef_VMKStep_TitledMenu" : "-APIdef_VMKStep_TitledMenu", const_cast<char*>(titledMenuDef));
+  registerAPI(add ? "APIvararg_VMKStep_TitledMenu" : "-APIvararg_VMKStep_TitledMenu", reinterpret_cast<void*>(titledMenuArgs));
+  registerAPI(add ? "API_VMKStep_CrescendoDialog" : "-API_VMKStep_CrescendoDialog", reinterpret_cast<void*>(showCrescendoDialog));
+  registerAPI(add ? "APIdef_VMKStep_CrescendoDialog" : "-APIdef_VMKStep_CrescendoDialog", const_cast<char*>(crescendoDialogDef));
+  registerAPI(add ? "APIvararg_VMKStep_CrescendoDialog" : "-APIvararg_VMKStep_CrescendoDialog", reinterpret_cast<void*>(crescendoDialogArgs));
   registerAPI(add ? "API_VMKStep_PlayProjectClick" : "-API_VMKStep_PlayProjectClick", reinterpret_cast<void*>(playProjectClick));
   registerAPI(add ? "APIdef_VMKStep_PlayProjectClick" : "-APIdef_VMKStep_PlayProjectClick", const_cast<char*>(projectClickDef));
   registerAPI(add ? "APIvararg_VMKStep_PlayProjectClick" : "-APIvararg_VMKStep_PlayProjectClick", reinterpret_cast<void*>(projectClickArgs));
