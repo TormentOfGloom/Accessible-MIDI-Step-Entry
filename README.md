@@ -4,7 +4,7 @@ Accessible MIDI Step Entry is a keyboard-first MIDI step recorder for REAPER's V
 
 **Requirements:** 64-bit REAPER for Windows and OSARA. The Alpha 1 baseline was tested with REAPER 6.83 and NVDA. The punctuation shortcuts use US Windows key positions.
 
-https://osara.reaperaccessibility.com/
+Download Osara: (https://osara.reaperaccessibility.com/).
 
 ## Install
 
