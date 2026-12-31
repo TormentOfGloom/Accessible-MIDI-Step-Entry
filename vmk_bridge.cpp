@@ -12,7 +12,7 @@ enum Key {
   Toggle = 1, PreviousBar, NextBar, PreviousTick, NextTick,
   PreviousSubdivision, NextSubdivision, SwitchSubdivision, Menu, DeleteNotes, Cancel,
   SwitchMode, Stop, VelocityUp, VelocityDown, SetVelocity, FocusUp, FocusDown, Help,
-  FixedVelocity, SelectItem, TransposeDown, TransposeUp, Crescendo, OctaveDown, OctaveUp, SpeechMenu
+  FixedVelocity, SelectItem, TransposeDown, TransposeUp, Crescendo, OctaveDown, OctaveUp, SpeechMenu, ToggleStepUndo
 };
 
 constexpr std::array<unsigned, 11> keys{
@@ -23,6 +23,7 @@ std::array<int, 128> commands{};
 std::array<bool, 256> consumed{};
 unsigned head = 0, tail = 0;
 bool editing = false;
+bool fixedControls = false;
 HHOOK hook = nullptr;
 HWND keyboardFocus = nullptr;
 HWND velocityHost = nullptr;
@@ -92,6 +93,7 @@ int stepCommand(unsigned key) {
   if (key == VK_PRIOR) return VelocityUp;
   if (key == VK_NEXT) return VelocityDown;
   if (key == VK_F1) return Help;
+  if (key == VK_F2) return ToggleStepUndo;
   return commandFor(key);
 }
 
@@ -108,7 +110,7 @@ LRESULT CALLBACK velocityEvents(HWND host, UINT message, WPARAM wParam, LPARAM l
   if (message == WM_NCDESTROY) {
     RemoveWindowSubclass(host, velocityEvents, id);
     velocityHost = velocityButton = nullptr;
-  } else if (editing && ((message == WM_COMMAND && velocityButton &&
+  } else if ((editing || fixedControls) && ((message == WM_COMMAND && velocityButton &&
       reinterpret_cast<HWND>(lParam) == velocityButton && HIWORD(wParam) == BN_CLICKED) ||
       (message == WM_SYSCOMMAND && (wParam & 0xfff0) == velocityControl))) {
     keyboardFocus = host;
@@ -156,7 +158,7 @@ void refreshVelocityControl() {
   if (velocityButton && !IsWindow(velocityButton)) velocityButton = nullptr;
   if (HMENU menu = GetSystemMenu(host, FALSE)) {
     EnableMenuItem(menu, static_cast<UINT>(velocityControl),
-      MF_BYCOMMAND | (editing ? MF_ENABLED : MF_GRAYED));
+      MF_BYCOMMAND | ((editing || fixedControls) ? MF_ENABLED : MF_GRAYED));
   }
   RECT area{};
   GetClientRect(host, &area);
@@ -199,7 +201,7 @@ void refreshVelocityControl() {
     SetWindowPos(velocityButton, nullptr, x, y, width, height,
       SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
   }
-  EnableWindow(velocityButton, editing);
+  EnableWindow(velocityButton, editing || fixedControls);
 }
 
 
@@ -209,6 +211,7 @@ constexpr wchar_t helpText[] =
   L"Focus the Virtual MIDI Keyboard. Select a track or MIDI item and stop the transport.\r\n"
   L"Enter starts recording or keeps your edits and pauses. Shift+Enter stops and returns to the item start.\r\n"
   L"Escape cancels the current recording session and reverts its edits. F1 opens this help.\r\n"
+  L"F2 toggles individual undo points for step recording. When off, use Undo Recorded media.\r\n"
   L"\r\n"
   L"Left bracket / Right bracket    Previous / next bar\r\n"
   L"Period / Slash    Previous / next MIDI tick\r\n"
@@ -225,6 +228,7 @@ constexpr wchar_t helpText[] =
   L"Shift+Left / Right    Transpose the current scope by one semitone\r\n"
   L"Ctrl+Shift+Left / Right    Transpose the current scope by one octave\r\n"
   L"Shift+V    Toggle fixed velocity for live and step input on this track\r\n"
+  L"Turn fixed velocity off before using Shift+Page Up or Shift+Page Down to change focus.\r\n"
   L"Ctrl+Shift+V    Apply a velocity curve to the item or focused layer\r\n"
   L"\r\n"
   L"Examples\r\n"
@@ -282,7 +286,9 @@ LRESULT CALLBACK intercept(int code, WPARAM removed, LPARAM data) {
         const bool repeat = (msg.lParam & (1L << 30)) != 0;
         if (!repeat) consumed[vk] = false;
         const int command = stepCommand(vk);
-        if (command && (editing || command == Toggle || command == Stop || command == Help || command == FixedVelocity || command == SpeechMenu)
+        if (command && (editing || command == Toggle || command == Stop || command == Help || command == FixedVelocity || command == SpeechMenu || command == ToggleStepUndo
+                || (fixedControls && (command == SetVelocity || command == VelocityUp || command == VelocityDown
+                  || command == FocusUp || command == FocusDown)))
             && inKeyboard(msg.hwnd) && inKeyboard(GetFocus())) {
           const bool repeatable = (command >= PreviousBar && command <= NextSubdivision)
             || command == VelocityUp || command == VelocityDown
@@ -315,6 +321,7 @@ extern "C" __declspec(dllexport) int attach(void*) {
   consumed.fill(false);
   head = tail = 0;
   editing = false;
+  fixedControls = false;
   keyboardFocus = nullptr;
   hook = SetWindowsHookExW(WH_GETMESSAGE, intercept, nullptr, GetCurrentThreadId());
   return hook ? 1 : 0;
@@ -325,6 +332,7 @@ extern "C" __declspec(dllexport) int detach(void*) {
   if (hook) UnhookWindowsHookEx(hook);
   hook = nullptr;
   editing = false;
+  fixedControls = false;
   keyboardFocus = nullptr;
   head = tail = 0;
   return 0;
@@ -332,6 +340,16 @@ extern "C" __declspec(dllexport) int detach(void*) {
 
 extern "C" __declspec(dllexport) int refreshControls(void*) {
   refreshVelocityControl();
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int enableFixedControls(void*) {
+  fixedControls = true;
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int disableFixedControls(void*) {
+  fixedControls = false;
   return 0;
 }
 

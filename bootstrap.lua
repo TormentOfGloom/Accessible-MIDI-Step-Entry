@@ -34,7 +34,7 @@ if not loaded then
 end
 local bridge = {}
 local filename = directory .. "VMK step entry - keyboard.dll"
-for _, export in ipairs({"attach", "detach", "poll", "enableEditing", "disableEditing", "restoreFocus", "refreshControls", "showHelp"}) do
+for _, export in ipairs({"attach", "detach", "poll", "enableEditing", "disableEditing", "restoreFocus", "refreshControls", "showHelp", "enableFixedControls", "disableFixedControls"}) do
   local callback, errorMessage = package.loadlib(filename, export)
   if not callback then
     fail("Could not load the Windows keyboard bridge.\n" .. tostring(errorMessage))

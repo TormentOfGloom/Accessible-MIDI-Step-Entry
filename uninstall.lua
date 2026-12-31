@@ -102,7 +102,7 @@ local function remove()
   r.AddRemoveReaScript(false, 0, files.uninstall, true)
   if path ~= files.uninstall then r.AddRemoveReaScript(false, 0, path, true) end
 
-  for _, key in ipairs({"advance", "divisions", "note shape", "shape mode", "shape advance", "fixed velocities", "muted speech"}) do
+  for _, key in ipairs({"advance", "divisions", "note shape", "shape mode", "shape advance", "fixed velocities", "muted speech", "step undo"}) do
     r.DeleteExtState(title, key, true)
   end
   for _, key in ipairs({"attached", "installing", "startup error", "running", "pause", "commands", "uninstall"}) do

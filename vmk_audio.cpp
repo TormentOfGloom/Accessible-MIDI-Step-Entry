@@ -48,17 +48,30 @@ private:
 using Note = std::array<unsigned char, 3>;
 constexpr double midiOnset = 0.005;
 constexpr double midiRelease = 0.17;
+struct TimedNote { Note note; double on, off; };
 
 class OneShot final : public PCM_source {
 public:
   OneShot(std::unique_ptr<PCM_source> source, double length)
     : source_(std::move(source)), length_(length) {}
-  explicit OneShot(std::vector<Note> notes) : notes_(std::move(notes)), length_(0.22) {}
+  explicit OneShot(const std::vector<TimedNote>& notes) : length_(0.22) {
+    events_.reserve(notes.size() * 2);
+    for (const auto& note : notes) {
+      events_.push_back({note.note, note.on, true});
+      events_.push_back({note.note, note.off, false});
+      length_ = std::max(length_, note.off + 0.05);
+    }
+    std::stable_sort(events_.begin(), events_.end(), [](const auto& a, const auto& b) {
+      return a.time == b.time ? !a.on && b.on : a.time < b.time;
+    });
+  }
   PCM_source* Duplicate() override {
     if (source_) return new OneShot(std::unique_ptr<PCM_source>(source_->Duplicate()), length_);
-    return new OneShot(notes_);
+    auto* duplicate = new OneShot(nullptr, length_);
+    duplicate->events_ = events_;
+    return duplicate;
   }
-  bool IsAvailable() override { return source_ ? source_->IsAvailable() : !notes_.empty(); }
+  bool IsAvailable() override { return source_ ? source_->IsAvailable() : !events_.empty(); }
   const char* GetType() override { return source_ ? source_->GetType() : "MIDI"; }
   bool SetFileName(const char*) override { return false; }
   int GetNumChannels() override { return source_ ? source_->GetNumChannels() : 1; }
@@ -96,26 +109,24 @@ public:
       std::fill_n(block->samples, static_cast<size_t>(block->length) * block->nch, ReaSample{});
     }
     block->samples_out = block->length;
-    sendAt(block, midiOnset, true);
-    sendAt(block, midiRelease, false);
+    for (const auto& event : events_) sendAt(block, event.note, event.time, event.on);
   }
 
 private:
-  void sendAt(PCM_source_transfer_t* block, double time, bool on) const {
+  void sendAt(PCM_source_transfer_t* block, const Note& note, double time, bool on) const {
     const auto offset = static_cast<int>(std::llround((time - block->time_s) * block->samplerate));
     if (offset < 0 || offset >= block->length) return;
-    for (const auto& note : notes_) {
-      MIDI_event_t event{};
-      event.frame_offset = offset;
-      event.size = 3;
-      event.midi_message[0] = static_cast<unsigned char>((on ? 0x90 : 0x80) | note[0]);
-      event.midi_message[1] = note[1];
-      event.midi_message[2] = on ? note[2] : 0;
-      block->midi_events->AddItem(&event);
-    }
+    MIDI_event_t event{};
+    event.frame_offset = offset;
+    event.size = 3;
+    event.midi_message[0] = static_cast<unsigned char>((on ? 0x90 : 0x80) | note[0]);
+    event.midi_message[1] = note[1];
+    event.midi_message[2] = on ? note[2] : 0;
+    block->midi_events->AddItem(&event);
   }
   std::unique_ptr<PCM_source> source_;
-  std::vector<Note> notes_;
+  struct Event { Note note; double time; bool on; };
+  std::vector<Event> events_;
   double length_;
 };
 
@@ -150,6 +161,7 @@ struct Preview {
   preview_register_t request{};
   ULONGLONG expires{};
   bool running = false;
+  bool phrase = false;
 };
 
 std::vector<std::unique_ptr<Preview>> previews;
@@ -216,9 +228,15 @@ bool metronomeAction(KbdSectionInfo*, int action, int, int, int, HWND) {
 int settingsRevision() { return metronomeRevision; }
 
 bool output(ReaProject* project, MediaTrack* track, int channel, std::unique_ptr<OneShot> sound,
-            double volume) {
+            double volume, bool phrase = false) {
   collectPreviews();
+  if (phrase) {
+    previews.erase(std::remove_if(previews.begin(), previews.end(), [project, track](const auto& preview) {
+      return preview->phrase && preview->project == project && preview->request.preview_track == track;
+    }), previews.end());
+  }
   auto preview = std::make_unique<Preview>(project, track, channel, std::move(sound), volume);
+  preview->phrase = phrase;
   preview->running = (track ? playTrack(project, &preview->request) : playPreview(&preview->request)) != 0;
   if (!preview->running) return false;
   previews.push_back(std::move(preview));
@@ -281,6 +299,9 @@ bool playProjectClick(ReaProject* project, int voice, const char* input, const c
 
 enum CurveControl { StartVelocity = 101, FinalVelocity, CurveShape, BeatMode, TimeMode, DurationLabel, Duration };
 struct CurveDialogState {
+  std::wstring start = L"20";
+  std::wstring final;
+  int shape = 0;
   bool timeMode = false;
   std::array<wchar_t, 48> beats{};
   std::array<wchar_t, 48> seconds{};
@@ -300,9 +321,12 @@ HWND addCurveControl(HWND dialog, const wchar_t* type, const wchar_t* text, DWOR
   return control;
 }
 
+void rememberDuration(HWND dialog, CurveDialogState& state) {
+  auto& value = state.timeMode ? state.seconds : state.beats;
+  GetDlgItemTextW(dialog, Duration, value.data(), static_cast<int>(value.size()));
+}
+
 void updateDurationMode(HWND dialog, CurveDialogState& state, bool timeMode) {
-  auto& oldValue = state.timeMode ? state.seconds : state.beats;
-  GetDlgItemTextW(dialog, Duration, oldValue.data(), static_cast<int>(oldValue.size()));
   state.timeMode = timeMode;
   CheckRadioButton(dialog, BeatMode, TimeMode, timeMode ? TimeMode : BeatMode);
   SetDlgItemTextW(dialog, DurationLabel, timeMode
@@ -317,10 +341,10 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
     SetWindowLongPtrW(dialog, DWLP_USER, param);
     SetWindowTextW(dialog, L"Velocity crescendo");
     addCurveControl(dialog, L"STATIC", L"&Start velocity (1 to 127)", WS_GROUP, -1, 8, 9, 115, 10);
-    HWND start = addCurveControl(dialog, L"EDIT", L"40", WS_TABSTOP | ES_NUMBER, StartVelocity,
+    HWND start = addCurveControl(dialog, L"EDIT", state->start.c_str(), WS_TABSTOP | ES_NUMBER, StartVelocity,
       129, 7, 45, 14, WS_EX_CLIENTEDGE);
     addCurveControl(dialog, L"STATIC", L"&Final velocity (1 to 127)", WS_GROUP, -1, 8, 28, 115, 10);
-    addCurveControl(dialog, L"EDIT", L"110", WS_TABSTOP | ES_NUMBER, FinalVelocity,
+    addCurveControl(dialog, L"EDIT", state->final.c_str(), WS_TABSTOP | ES_NUMBER, FinalVelocity,
       129, 26, 45, 14, WS_EX_CLIENTEDGE);
     addCurveControl(dialog, L"STATIC", L"&Curve shape", WS_GROUP, -1, 8, 47, 115, 10);
     HWND shape = addCurveControl(dialog, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
@@ -328,7 +352,7 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
     for (auto name : {L"Linear", L"Square", L"Slow start/end", L"Fast start", L"Fast end", L"Bezier"}) {
       SendMessageW(shape, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
     }
-    SendMessageW(shape, CB_SETCURSEL, 0, 0);
+    SendMessageW(shape, CB_SETCURSEL, state->shape, 0);
     addCurveControl(dialog, L"STATIC", L"Duration unit", WS_GROUP, -1, 8, 65, 115, 10);
     addCurveControl(dialog, L"BUTTON", L"&Beats", WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON,
       BeatMode, 129, 62, 55, 15);
@@ -337,7 +361,7 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
     HWND duration = addCurveControl(dialog, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL,
       Duration, 8, 94, 100, 14, WS_EX_CLIENTEDGE);
     SendMessageW(duration, EM_LIMITTEXT, state->beats.size() - 1, 0);
-    updateDurationMode(dialog, *state, false);
+    updateDurationMode(dialog, *state, state->timeMode);
     addCurveControl(dialog, L"BUTTON", L"OK", WS_GROUP | WS_TABSTOP | BS_DEFPUSHBUTTON,
       IDOK, 129, 119, 55, 14);
     addCurveControl(dialog, L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
@@ -352,6 +376,7 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
     switch (LOWORD(wParam)) {
       case BeatMode:
       case TimeMode:
+        rememberDuration(dialog, *state);
         updateDurationMode(dialog, *state, LOWORD(wParam) == TimeMode);
         return TRUE;
       case IDOK: {
@@ -378,12 +403,17 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
           return TRUE;
         }
         const auto shape = SendDlgItemMessageW(dialog, CurveShape, CB_GETCURSEL, 0, 0);
-        wchar_t duration[48]{};
-        GetDlgItemTextW(dialog, Duration, duration, 48);
-        char utf8[192]{};
-        WideCharToMultiByte(CP_UTF8, 0, duration, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        rememberDuration(dialog, *state);
+        const auto encode = [](const wchar_t* value) {
+          char utf8[192]{};
+          WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, sizeof(utf8), nullptr, nullptr);
+          std::string text(utf8);
+          std::replace(text.begin(), text.end(), ',', ' ');
+          return text;
+        };
         state->result = std::to_string(start) + "," + std::to_string(final) + ","
-          + std::to_string(shape) + "," + (state->timeMode ? "time," : "beats,") + utf8;
+          + std::to_string(shape) + "," + (state->timeMode ? "time," : "beats,")
+          + encode(state->beats.data()) + "," + encode(state->seconds.data());
         EndDialog(dialog, IDOK);
         return TRUE;
       }
@@ -395,7 +425,7 @@ INT_PTR CALLBACK curveDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM pa
   return FALSE;
 }
 
-const char* showCrescendoDialog() {
+const char* showCrescendoDialogWithValues(const char* saved) {
   struct DialogTemplate {
     DLGTEMPLATE dialog;
     WORD menu, windowClass, title, pointSize;
@@ -408,6 +438,24 @@ const char* showCrescendoDialog() {
   layout.pointSize = 9;
   wcscpy_s(layout.font, L"Segoe UI");
   CurveDialogState state;
+  if (saved) {
+    std::array<std::string, 6> values;
+    std::string input(saved, strnlen_s(saved, 512));
+    size_t first = 0;
+    for (auto& value : values) {
+      const auto last = input.find(',', first);
+      value = input.substr(first, last == std::string::npos ? last : last - first);
+      if (last == std::string::npos) break;
+      first = last + 1;
+    }
+    if (!values[0].empty()) state.start.assign(values[0].begin(), values[0].end());
+    state.final.assign(values[1].begin(), values[1].end());
+    std::from_chars(values[2].data(), values[2].data() + values[2].size(), state.shape);
+    state.shape = std::clamp(state.shape, 0, 5);
+    state.timeMode = values[3] == "time";
+    MultiByteToWideChar(CP_UTF8, 0, values[4].c_str(), -1, state.beats.data(), static_cast<int>(state.beats.size()));
+    MultiByteToWideChar(CP_UTF8, 0, values[5].c_str(), -1, state.seconds.data(), static_cast<int>(state.seconds.size()));
+  }
   static std::string response;
   const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog,
     GetActiveWindow(), curveDialog, reinterpret_cast<LPARAM>(&state));
@@ -415,8 +463,14 @@ const char* showCrescendoDialog() {
   return response.c_str();
 }
 
+const char* showCrescendoDialog() { return showCrescendoDialogWithValues(nullptr); }
+
 void* crescendoDialogArgs(void**, int) {
   return const_cast<char*>(showCrescendoDialog());
+}
+
+void* crescendoValuesArgs(void** args, int count) {
+  return count == 1 ? const_cast<char*>(showCrescendoDialogWithValues(static_cast<const char*>(args[0]))) : nullptr;
 }
 
 std::wstring menuText(const char* utf8, int length) {
@@ -543,13 +597,14 @@ void* titledMenuArgs(void** args, int count) {
   return reinterpret_cast<void*>(static_cast<INT_PTR>(selected));
 }
 
-bool playNotes(ReaProject* project, MediaTrack* track, const char* encoded) {
+bool playMIDI(ReaProject* project, MediaTrack* track, const char* encoded, bool phrase) {
   if (!project || enumProjects(-1, nullptr, 0) != project || !track
       || !validPointer(project, track, "MediaTrack*") || !encoded) return false;
+  const size_t stride = phrase ? 22 : 6;
   const auto size = strnlen_s(encoded, 12289);
-  if (size == 0 || size > 12288 || size % 6 != 0) return false;
-  std::vector<Note> notes;
-  for (size_t offset = 0; offset < size; offset += 6) {
+  if (size == 0 || size > 12288 || size % stride != 0) return false;
+  std::vector<TimedNote> notes;
+  for (size_t offset = 0; offset < size; offset += stride) {
     Note note{};
     for (size_t index = 0; index < 3; ++index) {
       unsigned value = 0;
@@ -559,9 +614,34 @@ bool playNotes(ReaProject* project, MediaTrack* track, const char* encoded) {
       note[index] = static_cast<unsigned char>(value);
     }
     if (note[0] > 15 || note[2] == 0) return false;
-    notes.push_back(note);
+    double on = midiOnset, off = midiRelease;
+    if (phrase) {
+      const char* start = encoded + offset + 6;
+      unsigned begin = 0, end = 0;
+      const auto a = std::from_chars(start, start + 8, begin, 16);
+      const auto b = std::from_chars(start + 8, start + 16, end, 16);
+      if (a.ptr != start + 8 || b.ptr != start + 16 || a.ec != std::errc{}
+          || b.ec != std::errc{} || begin >= end || end > 120000) return false;
+      on = midiOnset + begin / 1000.0;
+      off = midiOnset + end / 1000.0;
+    }
+    notes.push_back({note, on, off});
   }
-  return output(project, track, -1, std::make_unique<OneShot>(std::move(notes)), 1.0);
+  return output(project, track, -1, std::make_unique<OneShot>(notes), 1.0, phrase);
+}
+
+bool playNotes(ReaProject* project, MediaTrack* track, const char* encoded) {
+  return playMIDI(project, track, encoded, false);
+}
+
+bool playPhrase(ReaProject* project, MediaTrack* track, const char* encoded) {
+  return playMIDI(project, track, encoded, true);
+}
+
+void* phraseArgs(void** args, int count) {
+  const bool ok = count == 3 && playPhrase(static_cast<ReaProject*>(args[0]),
+    static_cast<MediaTrack*>(args[1]), static_cast<const char*>(args[2]));
+  return reinterpret_cast<void*>(static_cast<INT_PTR>(ok));
 }
 
 void* projectClickArgs(void** args, int count) {
@@ -592,7 +672,19 @@ const char crescendoDialogDef[] = "const char*\0\0\0Show the accessible velocity
 const char titledMenuDef[] = "int\0const char*,const char*\0title,options\0"
   "Show a titled keyboard menu. Separate options with | and prefix checked options with !.";
 
+const char crescendoValuesDef[] = "const char*\0const char*\0values\0"
+  "Show the crescendo dialog with start,final,shape,unit,beats,seconds defaults.";
+
+const char phraseDef[] = "bool\0ReaProject*,MediaTrack*,const char*\0project,track,notes\0"
+  "Preview a timed MIDI phrase. Pass channel, pitch, velocity, start and end milliseconds as hex.";
+
 void registerFunctions(bool add) {
+  registerAPI(add ? "API_VMKStep_PlayPhrase" : "-API_VMKStep_PlayPhrase", reinterpret_cast<void*>(playPhrase));
+  registerAPI(add ? "APIdef_VMKStep_PlayPhrase" : "-APIdef_VMKStep_PlayPhrase", const_cast<char*>(phraseDef));
+  registerAPI(add ? "APIvararg_VMKStep_PlayPhrase" : "-APIvararg_VMKStep_PlayPhrase", reinterpret_cast<void*>(phraseArgs));
+  registerAPI(add ? "API_VMKStep_CrescendoDialogWithValues" : "-API_VMKStep_CrescendoDialogWithValues", reinterpret_cast<void*>(showCrescendoDialogWithValues));
+  registerAPI(add ? "APIdef_VMKStep_CrescendoDialogWithValues" : "-APIdef_VMKStep_CrescendoDialogWithValues", const_cast<char*>(crescendoValuesDef));
+  registerAPI(add ? "APIvararg_VMKStep_CrescendoDialogWithValues" : "-APIvararg_VMKStep_CrescendoDialogWithValues", reinterpret_cast<void*>(crescendoValuesArgs));
   registerAPI(add ? "API_VMKStep_TitledMenu" : "-API_VMKStep_TitledMenu", reinterpret_cast<void*>(showTitledMenu));
   registerAPI(add ? "APIdef_VMKStep_TitledMenu" : "-APIdef_VMKStep_TitledMenu", const_cast<char*>(titledMenuDef));
   registerAPI(add ? "APIvararg_VMKStep_TitledMenu" : "-APIvararg_VMKStep_TitledMenu", reinterpret_cast<void*>(titledMenuArgs));
